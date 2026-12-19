@@ -22,7 +22,8 @@ For every Monerium IBAN the application can see:
    JSON-RPC node and creates one transaction per plain transfer — money that
    moved with no order behind it — with the other address as counterparty and
    the tx hash as purpose. The mint and burn legs of an order are folded onto
-   that order by tx hash, never booked twice;
+   that order by tx hash, never booked twice; any other transfer in the same
+   tx is booked on its own;
 4. remembers which order or transfer became which sevDesk row, and the last
    block scanned per address, so re-running is cheap.
 
@@ -79,11 +80,20 @@ npm run cli -- check                          # balance drift per IBAN, reported
 ```
 
 `sync` without `--apply` writes nothing. That is the default on purpose.
+A bare `--since`/`--until` day starts at midnight Europe/Berlin, and every
+line is dated with its Berlin day (`2026-09-06T00:00:00+02:00`), so a payment
+at 23:30 UTC on 31 December lands in the new year. `--since`, `--until`,
+`--iban` and `--confirmations` given without a value stop the run (exit 2).
+
+One `sync` runs at a time: it holds `<state file>.lock` while it runs and a
+second one exits 2. A crashed run leaves the lock behind; delete it by hand.
 
 The first on-chain scan of an address needs a start: `--since`, else the
 earliest processed order's date. Later runs continue from the last scanned
-block (kept in the state file, advanced only after an apply completes), with
-a confirmation margin of `CHAIN_CONFIRMATIONS` blocks (12) behind the head.
+block (kept in the state file, advanced only after an apply completes); a
+`--since` later than that block starts at the block after it instead, so no
+range is skipped. The confirmation margin is `CHAIN_CONFIRMATIONS` blocks (12)
+behind the head; it and `CHAIN_MAX_BLOCK_SPAN` must be non-negative integers.
 Long windows are read in chunks of `CHAIN_MAX_BLOCK_SPAN` (5000) blocks,
 halved whenever the node refuses a range. Public RPCs are slow; a month of
 Gnosis is roughly 100 requests.
@@ -102,14 +112,19 @@ sevDesk has no external-id field on a transaction, so losing the state file
 is handled differently: the next sync reads the existing rows on the account
 and **adopts** any whose day, signed amount, counterparty account and purpose
 match an order, one row per order, and creates only what is genuinely
-missing. Two identical payments on one day stay two rows (tested).
+missing. Two identical payments on one day stay two rows (tested). The day
+compared is the Berlin day on our side and the date as sevDesk wrote it on
+theirs.
+
+`check` reports a sevDesk sum higher than Monerium's balance as a likely
+duplicate booking in sevDesk.
 
 ## Verified against, and not
 
 Shapes come from the two published OpenAPI documents, not from memory:
 sevDesk's at `https://api.sevdesk.de/openapi.yaml`, Monerium's at
 `https://docs.monerium.com/redocusaurus/api.yaml`. The tests
-(`npm test`, 26 checks) run the clients against in-process stubs that enforce
+(`npm test`, 36 checks) run the clients against in-process stubs that enforce
 the auth each API demands, plus a JSON-RPC stub with a block-range cap.
 
 **Proven against the Monerium sandbox and the public Base Sepolia RPC**
@@ -126,8 +141,9 @@ history starts and says so.
 
 **No call has been made to the real sevDesk API.** Untested until one run:
 
-- whether sevDesk accepts an RFC3339 `Z` timestamp in `valueDate` (their
-  examples show `+02:00` offsets);
+- whether sevDesk accepts the Berlin-midnight `valueDate` we send
+  (`2026-09-06T00:00:00+02:00`, the shape their examples show) and returns it
+  with the same date part;
 - whether sevDesk's auto-mapping picks up invoice numbers from the memo we
   put in `paymtPurpose`;
 - the `accountingNumber` a created file-import account is given by default

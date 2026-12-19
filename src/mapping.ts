@@ -50,11 +50,25 @@ export function paymentPurpose(order: MoneriumOrder): string {
   return memo;
 }
 
-/** Calendar day of an RFC3339 timestamp, in UTC. Used only for matching. */
-export function dayOf(ts: string): string {
+/** Calendar day of a timestamp in Europe/Berlin, the day the books are kept in. */
+export function berlinDay(ts: string): string {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return ts.slice(0, 10);
-  return d.toISOString().slice(0, 10);
+  return d.toLocaleDateString("sv-SE", { timeZone: "Europe/Berlin" });
+}
+
+/** The instant a `YYYY-MM-DD` day starts in Europe/Berlin. */
+export function berlinMidnight(day: string): Date {
+  const utc = Date.parse(`${day}T00:00:00Z`);
+  const wall = Date.parse(new Date(utc).toLocaleString("sv-SE", { timeZone: "Europe/Berlin" }).replace(" ", "T") + "Z");
+  return new Date(2 * utc - wall);
+}
+
+/** sevDesk booking date: Berlin midnight of the movement's Berlin day, with its offset, as sevDesk writes it. */
+export function berlinValueDate(ts: string): string {
+  const day = berlinDay(ts);
+  const hours = (Date.parse(`${day}T00:00:00Z`) - berlinMidnight(day).getTime()) / 3_600_000;
+  return `${day}T00:00:00+0${hours}:00`;
 }
 
 /**
@@ -69,7 +83,7 @@ export function fingerprint(p: { day: string; cents: bigint; acctNo?: string | n
 
 export function fingerprintOfSevdesk(t: SevdeskTransaction): string | undefined {
   try {
-    return fingerprint({ day: dayOf(t.valueDate), cents: toCents(t.amount), acctNo: t.payeePayerAcctNo, purpose: t.paymtPurpose });
+    return fingerprint({ day: t.valueDate.slice(0, 10), cents: toCents(t.amount), acctNo: t.payeePayerAcctNo, purpose: t.paymtPurpose });
   } catch {
     return undefined;
   }
@@ -86,7 +100,7 @@ export function mapOrder(order: MoneriumOrder, checkAccountId: number): MappingR
   }
   if (cents <= 0n) return { ok: false, reason: `amount ${order.amount} is not positive` };
   const signed = order.kind === "issue" ? cents : -cents;
-  const valueDate = order.meta.processedAt ?? order.meta.placedAt;
+  const valueDate = berlinValueDate(order.meta.processedAt ?? order.meta.placedAt);
   const { acctNo, bankCode } = counterpartAccount(order);
   const purpose = paymentPurpose(order);
   const draft: SevdeskTransactionCreate = {
@@ -100,7 +114,7 @@ export function mapOrder(order: MoneriumOrder, checkAccountId: number): MappingR
     checkAccount: { id: checkAccountId, objectName: "CheckAccount" },
     status: 100,
   };
-  return { ok: true, draft, cents: signed, fingerprint: fingerprint({ day: dayOf(valueDate), cents: signed, acctNo, purpose }) };
+  return { ok: true, draft, cents: signed, fingerprint: fingerprint({ day: valueDate.slice(0, 10), cents: signed, acctNo, purpose }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -131,9 +145,10 @@ export function mapTransfer(t: ChainTransfer, account: string, decimals: number,
   const other = incoming ? t.from : t.to;
   const acctNo = `${t.chain}:${other}`;
   const purpose = `EURe on-chain transfer ${t.txHash}${rounded ? ` (exact ${exact} EURe)` : ""}`;
+  const valueDate = berlinValueDate(t.at);
   const draft: SevdeskTransactionCreate = {
-    valueDate: t.at,
-    entryDate: t.at,
+    valueDate,
+    entryDate: valueDate,
     amount: centsToNumber(signed),
     payeePayerName: `${t.chain} ${other}`,
     payeePayerAcctNo: acctNo,
@@ -141,5 +156,5 @@ export function mapTransfer(t: ChainTransfer, account: string, decimals: number,
     checkAccount: { id: checkAccountId, objectName: "CheckAccount" },
     status: 100,
   };
-  return { ok: true, draft, cents: signed, fingerprint: fingerprint({ day: dayOf(t.at), cents: signed, acctNo, purpose }) };
+  return { ok: true, draft, cents: signed, fingerprint: fingerprint({ day: valueDate.slice(0, 10), cents: signed, acctNo, purpose }) };
 }

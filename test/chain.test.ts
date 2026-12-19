@@ -10,7 +10,7 @@ import { roundToCents, unitsToCents } from "../src/money.js";
 import { order, startMoneriumStub, startRpcStub, startSevdeskStub, type MoneriumStub, type RpcStub, type SevdeskStub } from "./stubs.js";
 
 const CREDS = { clientId: "app-id", clientSecret: "app-secret" };
-const SEV_TOKEN = "b7794de0085f5cd00560f160f290af38";
+const SEV_TOKEN = "test-sevdesk-token";
 const ME = "0xabc0000000000000000000000000000000000001";
 const EURE = "0xcb444e90d8198415266c6a2724b7900fb12fc56e";
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -246,4 +246,37 @@ test("--iban limits the accounts, and an IBAN Monerium does not know is named", 
   const plan = await planSync(deps(), { createAccounts: true, chain: false, ibans: ["ee127310138155512606682602", "DE00000000000000000000"] });
   assert.deepEqual(plan.accounts.map((a) => a.iban), ["EE127310138155512606682602"]);
   assert.match(plan.notes[0], /DE00000000000000000000 is not one Monerium attributes/);
+});
+
+test("a plain transfer in the same tx as an order's burn is booked, only the burn is covered", async () => {
+  rpc.logs.push({ token: EURE, from: ME, to: BOB, value: 1n * E, blockNumber: blockAt("2026-09-02T08:05:00Z"), txHash: "0xburn1", logIndex: 2 });
+  const plan = await planSync(deps(), { createAccounts: true, since: new Date("2026-09-01T00:00:00Z") });
+  const kinds = Object.fromEntries(plan.actions.map((a) => [a.id, a.kind]));
+  assert.equal(kinds["gnosis:0xburn1:1"], "covered");
+  assert.equal(kinds["gnosis:0xburn1:2"], "create");
+});
+
+test("a non-integer cursor in the state file is ignored, not read as block 1", async () => {
+  const state = SyncState.inMemory();
+  state.data.cursors[`gnosis:${ME}`] = { lastScannedBlock: null as unknown as number };
+  const plan = await planSync(deps(state), { createAccounts: true });
+  assert.equal(plan.accounts[0].scan?.fromBlock, blockAt("2026-09-01T09:00:00Z"), "anchored on the earliest order, as with no cursor");
+});
+
+test("--since after the cursor scans from the cursor, leaving no gap", async () => {
+  const state = SyncState.inMemory();
+  const cursor = blockAt("2026-09-01T12:00:00Z");
+  state.data.cursors[`gnosis:${ME}`] = { lastScannedBlock: cursor };
+  const plan = await planSync(deps(state), { createAccounts: true, since: new Date("2026-09-03T00:00:00Z") });
+  assert.equal(plan.accounts[0].scan?.fromBlock, cursor + 1);
+  assert.ok(plan.actions.some((a) => a.id === "gnosis:0xburn1:1"), "the 09-02 burn between cursor and --since is read");
+});
+
+test("creates are in date order across sources even with covered and skipped rows between them", async () => {
+  mon.orders.push(order({ id: "o-late", kind: "issue", amount: "5", address: ME, meta: { placedAt: "2026-09-04T11:00:00Z", processedAt: "2026-09-04T12:00:00Z" } }));
+  const plan = await planSync(deps(), { createAccounts: true, since: new Date("2026-09-01T00:00:00Z") });
+  const days = plan.actions.filter((a) => a.kind === "create").map((a) => a.kind === "create" && a.draft.valueDate.slice(0, 10));
+  assert.deepEqual(days, [...days].sort());
+  assert.equal(days.length, 5);
+  assert.ok(plan.actions.slice(0, 5).every((a) => a.kind === "create"), "creates first, the rest after");
 });
