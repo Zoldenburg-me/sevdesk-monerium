@@ -20,7 +20,7 @@
  */
 import { formatCents, roundToCents, toCents } from "./money.js";
 import { fingerprintOfSevdesk, mapOrder, mapTransfer, normalizeIban, transferKey } from "./mapping.js";
-import { JsonRpc, rpcUrlFor, type ChainTransfer } from "./chain.js";
+import { JsonRpc, rpcUrlFor, ZERO_ADDRESS, type ChainTransfer } from "./chain.js";
 import type { MoneriumClient, MoneriumIban, MoneriumOrder, MoneriumToken } from "./monerium.js";
 import type { SevdeskCheckAccount, SevdeskClient, SevdeskTransactionCreate } from "./sevdesk.js";
 import type { SyncState } from "./state.js";
@@ -136,7 +136,8 @@ async function scanAccount(
     }
     const head = await rpc.headNumber();
     const safeHead = head - (opts.confirmations ?? 12);
-    const cursor = deps.state.data.cursors[`${acc.chain}:${acc.address.toLowerCase()}`]?.lastScannedBlock;
+    const saved = deps.state.data.cursors[`${acc.chain}:${acc.address.toLowerCase()}`]?.lastScannedBlock;
+    const cursor = Number.isInteger(saved) ? saved! : undefined;
     let fromBlock: number;
     if (cursor !== undefined && !opts.since) fromBlock = cursor + 1;
     else {
@@ -147,6 +148,8 @@ async function scanAccount(
       if (history.block > 0 && new Date(history.at).getTime() > start.getTime()) {
         acc.historyNote = `RPC for ${acc.chain} serves history from block ${history.block} (${history.at.slice(0, 10)}); transfers of ${acc.address} before that are not readable from this node`;
       }
+      // The cursor moves to toBlock after apply, so a later --since must not leave a gap behind it.
+      if (cursor !== undefined) fromBlock = Math.min(fromBlock, cursor + 1);
     }
     let toBlock = safeHead;
     if (opts.until) {
@@ -305,7 +308,7 @@ export async function planSync(deps: SyncDeps, opts: SyncOptions = {}): Promise<
       actions.push({ kind: "already", source: "chain", id, transactionId: already.transactionId });
       continue;
     }
-    const byOrder = orderByTx.get(t.txHash.toLowerCase());
+    const byOrder = t.from === ZERO_ADDRESS || t.to === ZERO_ADDRESS ? orderByTx.get(t.txHash.toLowerCase()) : undefined;
     if (byOrder) {
       actions.push({ kind: "covered", source: "chain", id, by: byOrder });
       continue;
@@ -319,10 +322,9 @@ export async function planSync(deps: SyncDeps, opts: SyncOptions = {}): Promise<
   }
 
   // Creates land in date order across both sources.
-  const at = (a: PlannedAction) => (a.kind === "create" ? a.draft.valueDate : "");
-  actions.sort((a, b) => (a.kind === "create" && b.kind === "create" ? at(a).localeCompare(at(b)) : 0));
+  const creates = actions.filter((a) => a.kind === "create").sort((a, b) => a.draft.valueDate.localeCompare(b.draft.valueDate));
 
-  return { accounts, actions, ordersSeen: orders.length, transfersSeen: chainRows.length, notes };
+  return { accounts, actions: [...creates, ...actions.filter((a) => a.kind !== "create")], ordersSeen: orders.length, transfersSeen: chainRows.length, notes };
 }
 
 export async function applySync(deps: SyncDeps, plan: SyncPlan): Promise<SyncReport> {
@@ -441,7 +443,9 @@ export async function checkDrift(deps: SyncDeps, opts: { profile?: string; ibans
         ? "Monerium reported no EUR balance for this address"
         : delta === 0n
           ? "in agreement"
-          : `Monerium holds ${formatCents(delta)} EUR more than sevDesk's running sum: unmirrored movements (run sync, with --since for the first on-chain scan), a mint/burn with no visible order, sub-cent rounding, or transfers still inside the confirmation window`;
+          : delta < 0n
+            ? `sevDesk's running sum is ${formatCents(-delta)} EUR more than Monerium holds: most likely a duplicate booking in sevDesk, else an outgoing movement not yet mirrored (run sync)`
+            : `Monerium holds ${formatCents(delta)} EUR more than sevDesk's running sum: unmirrored movements (run sync, with --since for the first on-chain scan), a mint/burn with no visible order, sub-cent rounding, or transfers still inside the confirmation window`;
     out.push({ iban, chain: i.chain, address: i.address, checkAccountId: acc.id, moneriumBalance, sevdeskSum: formatCents(sum), deltaCents: delta, note });
   }
   return out;

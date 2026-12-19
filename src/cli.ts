@@ -12,13 +12,14 @@
  * Writes to sevDesk happen only under `sync --apply`. Nothing ever writes
  * to Monerium.
  */
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, unlinkSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { MoneriumClient } from "./monerium.js";
 import { SevdeskClient } from "./sevdesk.js";
 import { SyncState } from "./state.js";
 import { applySync, checkDrift, planSync, type SyncPlan } from "./sync.js";
 import { formatCents } from "./money.js";
+import { berlinMidnight } from "./mapping.js";
 
 function loadEnv() {
   const p = resolve(process.cwd(), ".env");
@@ -48,17 +49,31 @@ function parseArgs(argv: string[]) {
       } else flags[key] = true;
     } else positional.push(a);
   }
+  for (const k of ["since", "until", "iban", "confirmations"]) {
+    if (flags[k] === true) {
+      console.error(`--${k} needs a value`);
+      process.exit(2);
+    }
+  }
   return { command: positional[0], flags };
 }
 
 function parseDate(v: string | boolean | undefined, name: string): Date | undefined {
   if (typeof v !== "string") return undefined;
-  const d = new Date(v);
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(v) ? berlinMidnight(v) : new Date(v);
   if (Number.isNaN(d.getTime())) {
     console.error(`--${name} must be a date, got "${v}"`);
     process.exit(2);
   }
   return d;
+}
+
+function count(v: string, name: string): number {
+  if (!/^\d+$/.test(v)) {
+    console.error(`${name} must be a non-negative integer, got "${v}"`);
+    process.exit(2);
+  }
+  return Number(v);
 }
 
 function printPlan(plan: SyncPlan) {
@@ -119,25 +134,42 @@ async function main() {
       return;
     }
     case "sync": {
-      const plan = await planSync(deps, {
-        since: parseDate(flags.since, "since"),
-        until: parseDate(flags.until, "until"),
-        profile,
-        createAccounts: flags["create-accounts"] === true,
-        accountName: typeof flags["account-name"] === "string" ? flags["account-name"] : undefined,
-        chain: flags["no-chain"] !== true,
-        ibans: typeof flags.iban === "string" ? flags.iban.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
-        confirmations: typeof flags.confirmations === "string" ? Number(flags.confirmations) : Number(process.env.CHAIN_CONFIRMATIONS || 12),
-        maxBlockSpan: Number(process.env.CHAIN_MAX_BLOCK_SPAN || 5000),
-      });
-      printPlan(plan);
-      if (flags.apply !== true) {
-        console.log("dry run — nothing written. Re-run with --apply to create the lines above in sevDesk.");
-        return;
+      const confirmations = count(typeof flags.confirmations === "string" ? flags.confirmations : process.env.CHAIN_CONFIRMATIONS || "12", "--confirmations");
+      const since = parseDate(flags.since, "since");
+      const until = parseDate(flags.until, "until");
+      const maxBlockSpan = count(process.env.CHAIN_MAX_BLOCK_SPAN || "5000", "CHAIN_MAX_BLOCK_SPAN");
+      const lock = `${state.path}.lock`;
+      mkdirSync(dirname(lock), { recursive: true });
+      try {
+        closeSync(openSync(lock, "wx"));
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        console.error(`another sync holds ${lock}; if none is running, delete that file and retry`);
+        process.exit(2);
       }
-      const report = await applySync(deps, plan);
-      console.log(`applied: ${report.created.length} created, ${report.adopted.length} adopted, ${report.already} already mirrored, ${report.covered} covered by an order, ${report.skipped.length} skipped, ${report.accountsCreated.length} account(s) created`);
-      return;
+      try {
+        const plan = await planSync(deps, {
+          since,
+          until,
+          profile,
+          createAccounts: flags["create-accounts"] === true,
+          accountName: typeof flags["account-name"] === "string" ? flags["account-name"] : undefined,
+          chain: flags["no-chain"] !== true,
+          ibans: typeof flags.iban === "string" ? flags.iban.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
+          confirmations,
+          maxBlockSpan,
+        });
+        printPlan(plan);
+        if (flags.apply !== true) {
+          console.log("dry run — nothing written. Re-run with --apply to create the lines above in sevDesk.");
+          return;
+        }
+        const report = await applySync(deps, plan);
+        console.log(`applied: ${report.created.length} created, ${report.adopted.length} adopted, ${report.already} already mirrored, ${report.covered} covered by an order, ${report.skipped.length} skipped, ${report.accountsCreated.length} account(s) created`);
+        return;
+      } finally {
+        unlinkSync(lock);
+      }
     }
     case "check": {
       const lines = await checkDrift(deps, { profile, ibans: typeof flags.iban === "string" ? flags.iban.split(",").map((x) => x.trim()).filter(Boolean) : undefined });

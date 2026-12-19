@@ -4,12 +4,16 @@ import { MoneriumClient } from "../src/monerium.js";
 import { SevdeskClient } from "../src/sevdesk.js";
 import { SyncState } from "../src/state.js";
 import { applySync, checkDrift, planSync } from "../src/sync.js";
-import { mapOrder, paymentPurpose } from "../src/mapping.js";
+import { berlinMidnight, mapOrder, paymentPurpose } from "../src/mapping.js";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { formatCents, toCents } from "../src/money.js";
 import { order, startMoneriumStub, startSevdeskStub, type MoneriumStub, type SevdeskStub } from "./stubs.js";
 
 const CREDS = { clientId: "app-id", clientSecret: "app-secret" };
-const SEV_TOKEN = "b7794de0085f5cd00560f160f290af38";
+const SEV_TOKEN = "test-sevdesk-token";
 const ADDRESS = "0xAbC0000000000000000000000000000000000001";
 const IBAN = "DE02100500000054540402";
 
@@ -72,7 +76,7 @@ test("mapping: issue is positive, redeem negative, only processed orders, IBAN w
   assert.equal(issue.draft.payeePayerName, "Anna Kunde");
   assert.equal(issue.draft.payeePayerAcctNo, IBAN);
   assert.equal(issue.draft.paymtPurpose, "Rechnung RE-2026-001");
-  assert.equal(issue.draft.valueDate, "2026-09-01T10:15:00Z");
+  assert.equal(issue.draft.valueDate, "2026-09-01T00:00:00+02:00");
   assert.equal(issue.draft.status, 100);
   assert.deepEqual(issue.draft.checkAccount, { id: 7, objectName: "CheckAccount" });
 
@@ -203,7 +207,7 @@ test("a failed create mid-run keeps what landed and the retry creates only the r
   assert.ok(!state.data.orders["o-redeem"]);
 
   const retry = await planSync(deps(state));
-  assert.deepEqual(retry.actions.map((a) => [a.id, a.kind]), [["o-issue", "already"], ["o-redeem", "create"], ["o-pending", "skip"], ["o-rejected", "skip"]]);
+  assert.deepEqual(retry.actions.map((a) => [a.id, a.kind]), [["o-redeem", "create"], ["o-issue", "already"], ["o-pending", "skip"], ["o-rejected", "skip"]]);
   await applySync(deps(state), retry);
   assert.equal(sev.transactions.length, origLength + 2);
 });
@@ -232,7 +236,7 @@ test("drift: agreement after a full sync, a delta when EURe moved without an ord
   mon.balances[`gnosis:${ADDRESS.toLowerCase()}`] = "1000.00"; // 34.56 EURe sent on-chain, no order
   lines = await checkDrift(deps(state));
   assert.equal(lines[0].deltaCents, -3456n);
-  assert.match(lines[0].note, /unmirrored movements/);
+  assert.match(lines[0].note, /not yet mirrored/);
   assert.equal(sev.transactions.length, 2, "drift is reported, never repaired");
 });
 
@@ -263,4 +267,66 @@ test("orders are read per profile: a second profile's orders are not lost behind
   assert.equal(plan.actions.filter((a) => a.kind === "create").length, 3);
   const asked = mon.requestedProfiles.slice(-2).sort();
   assert.deepEqual(asked, ["p1", "p2"]);
+});
+
+test("a sevDesk row written at Berlin midnight (+02:00) is the same day as our order, so a lost state adopts it", async () => {
+  mon.orders = [order({ id: "o-sep6", kind: "issue", amount: "12", meta: { placedAt: "2026-09-06T07:00:00Z", processedAt: "2026-09-06T08:00:00Z" } })];
+  sev.accounts.push({ id: "2", objectName: "CheckAccount", name: "Monerium", iban: IBAN, type: "online", currency: "EUR", status: "100" });
+  sev.transactions = [{ id: "900", objectName: "CheckAccountTransaction", valueDate: "2026-09-06T00:00:00+02:00", amount: "12.00", payeePayerName: "Anna Kunde", payeePayerAcctNo: IBAN, paymtPurpose: "Rechnung RE-2026-001", checkAccount: { id: "2", objectName: "CheckAccount" }, status: "100" }];
+  const plan = await planSync(deps());
+  assert.deepEqual(plan.actions.map((a) => [a.id, a.kind]), [["o-sep6", "adopt"]]);
+});
+
+test("booking dates are the Berlin day: a New Year's Eve payment at 23:30 UTC lands on 1 January; a bare --since day starts at Berlin midnight", () => {
+  const r = mapOrder(order({ id: "nye", kind: "issue", amount: "1", meta: { placedAt: "2026-12-31T23:00:00Z", processedAt: "2026-12-31T23:30:00Z" } }), 7);
+  assert.ok(r.ok);
+  assert.equal(r.draft.valueDate, "2027-01-01T00:00:00+01:00");
+  assert.equal(r.draft.entryDate, "2027-01-01T00:00:00+01:00");
+  assert.equal(berlinMidnight("2026-09-01").toISOString(), "2026-08-31T22:00:00.000Z");
+  assert.equal(berlinMidnight("2026-12-01").toISOString(), "2026-11-30T23:00:00.000Z");
+});
+
+test("drift: sevDesk holding more than Monerium names a duplicate booking, not a negative surplus", async () => {
+  const state = SyncState.inMemory();
+  await applySync(deps(state), await planSync(deps(state), { createAccounts: true }));
+  mon.balances[`gnosis:${ADDRESS.toLowerCase()}`] = "1029.56";
+  const [line] = await checkDrift(deps(state));
+  assert.equal(line.deltaCents, -500n);
+  assert.match(line.note, /5\.00 EUR more than Monerium holds: most likely a duplicate booking in sevDesk/);
+  assert.doesNotMatch(line.note, /holds -/);
+});
+
+// The CLI, run as a process against unreachable APIs: each refusal below must
+// exit 2 before any network call (which would exit 1).
+function cli(args: string[], dir = mkdtempSync(join(tmpdir(), "sm-cli-"))) {
+  const r = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "../src/cli.ts"), ...args], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, MONERIUM_CLIENT_ID: "x", MONERIUM_CLIENT_SECRET: "x", SEVDESK_API_TOKEN: "x", MONERIUM_BASE_URL: "http://127.0.0.1:9", SEVDESK_BASE_URL: "http://127.0.0.1:9", SYNC_STATE_PATH: join(dir, "sync.json") },
+  });
+  return { status: r.status, err: r.stderr, dir };
+}
+
+test("cli: a flag given without its value is refused, not ignored", () => {
+  const r = cli(["sync", "--since", "--apply"]);
+  assert.equal(r.status, 2, r.err);
+  assert.match(r.err, /--since needs a value/);
+});
+
+test("cli: --confirmations and CHAIN_MAX_BLOCK_SPAN must be non-negative integers", () => {
+  const r = cli(["sync", "--confirmations", "twelve"]);
+  assert.equal(r.status, 2, r.err);
+  assert.match(r.err, /--confirmations must be a non-negative integer/);
+});
+
+test("cli: a second sync while the lock file exists exits 2 and leaves the lock alone", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sm-cli-"));
+  writeFileSync(join(dir, "sync.json.lock"), "");
+  const r = cli(["sync", "--no-chain"], dir);
+  assert.equal(r.status, 2, r.err);
+  assert.match(r.err, /another sync holds/);
+  assert.ok(existsSync(join(dir, "sync.json.lock")));
+  const free = cli(["sync", "--no-chain"]);
+  assert.equal(free.status, 1, "with no lock the run proceeds to the (unreachable) API");
+  assert.ok(!existsSync(join(free.dir, "sync.json.lock")), "the lock is removed when the run ends");
 });
